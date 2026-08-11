@@ -7,13 +7,13 @@
 
 结合现有能力栈：
 
-| 能力 | 状态 | 与 Agent Runtime 的映射 |
-|------|------|-------------------------|
-| Go 后端 10 年 | ✅ | Runtime / Executor 实现语言 |
-| Gateway 架构 | ✅ | Agent Request 入口、路由、限流 |
-| DevOps / K8s | ✅ | 生命周期、调度、可观测 |
-| LLM API 管理 | ✅ | Planner ↔ Model Provider 链路 |
-| Middleware 思维 | ✅ | Tool Plugin、拦截器、重试链 |
+| 能力            | 状态  | 与 Agent Runtime 的映射         |
+| ------------- | --- | --------------------------- |
+| Go 后端 10 年    | ✅   | Runtime / Executor 实现语言     |
+| Gateway 架构    | ✅   | Agent Request 入口、路由、限流      |
+| DevOps / K8s  | ✅   | 生命周期、调度、可观测                 |
+| LLM API 管理    | ✅   | Planner ↔ Model Provider 链路 |
+| Middleware 思维 | ✅   | Tool Plugin、拦截器、重试链         |
 
 这些能力天然适合做 **Agent Runtime**，而不是纯应用层 Prompt 拼装。
 
@@ -71,7 +71,7 @@
 
 | 阶段 | 时间 | 目标 | 目录 |
 |------|------|------|------|
-| Phase 1 | 10h | 理解 Agent Runtime 基础 | [01-phase1-basics](./01-phase1-basics/) |
+| Phase 1 | 14h | 理解 Agent Runtime 基础 | [01-phase1-basics](./01-phase1-basics/) ✍️ 内容已展开 |
 | Phase 2 | 20h | 掌握 Agent 执行模型 | [02-phase2-execution-engine](./02-phase2-execution-engine/) |
 | Phase 3 | 20h | 学习 Workflow Runtime | [03-phase3-workflow-runtime](./03-phase3-workflow-runtime/) |
 | Phase 4 | 20h | 自己实现 Runtime | [04-phase4-build-runtime](./04-phase4-build-runtime/) |
@@ -84,7 +84,7 @@
 Agent Runtime/
 ├── README.md
 ├── 00-overview/                 # 总览、定位、职业路径
-├── 01-phase1-basics/            # Agent Loop / State / Lifecycle
+├── 01-phase1-basics/            # ✍️ 已展开：Loop / State / Lifecycle / 异常恢复 / Lab / 自测
 ├── 02-phase2-execution-engine/  # Task / Tool / Context
 ├── 03-phase3-workflow-runtime/  # DAG / LangGraph / Temporal
 ├── 04-phase4-build-runtime/     # Mini Agent Runtime（Go）
