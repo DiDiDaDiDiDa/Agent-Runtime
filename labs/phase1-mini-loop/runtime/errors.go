@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 )
 
@@ -115,5 +117,15 @@ func AsRuntimeError(err error) *RuntimeError {
 	if errors.As(err, &re) {
 		return re
 	}
-	panic("TODO(step1): 实现 AsRuntimeError —— 见 errors_test.go")
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return &RuntimeError{Class: ClassTimeout, Code: "ctx.deadline", Message: err.Error(), Cause: err}
+	case errors.Is(err, context.Canceled):
+		return &RuntimeError{Class: ClassDeterministic, Code: "ctx.canceled", Message: err.Error(), Cause: err}
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return &RuntimeError{Class: ClassTransient, Code: "net.op", Message: err.Error(), Cause: err}
+	}
+	return &RuntimeError{Class: ClassSystem, Code: "system.unknown", Message: err.Error(), Cause: err}
 }
