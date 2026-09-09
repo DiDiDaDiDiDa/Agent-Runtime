@@ -38,24 +38,26 @@ func PolicyFor(err *RuntimeError) RetryPolicy {
 		MaxDelay: 5 * time.Second, Multiplier: 2, Jitter: true}
 }
 
-// ============================================================
-// TODO(step2) —— 你要实现的第 4 块：退避计算
-//
-// 目标：让 retry_test.go 全绿。
-//
-// 公式：delay = BaseDelay * Multiplier^attempt，上限 MaxDelay
-// 开启 Jitter 时，在 [50%, 100%] 区间内随机取值。
-//
-// attempt 从 0 开始计数（第一次重试 attempt=0）。
-// ============================================================
-
 // Backoff 计算第 attempt 次重试应等待的时长。
 //
-// TODO(step2): 实现。
+// delay = BaseDelay * Multiplier^attempt，上限 MaxDelay。
+// 开启 Jitter 时，在 [50%, 100%] 区间内随机取值。
+// attempt 从 0 开始计数（第一次重试 attempt=0）。
 func Backoff(p RetryPolicy, attempt int) time.Duration {
-	panic("TODO(step2): 实现 Backoff —— 见 retry_test.go")
+	if attempt < 0 {
+		attempt = 0
+	}
+	mult := p.Multiplier
+	if mult <= 0 {
+		mult = 1
+	}
+	delay := float64(p.BaseDelay) * math.Pow(mult, float64(attempt))
+	if p.MaxDelay > 0 && delay > float64(p.MaxDelay) {
+		delay = float64(p.MaxDelay)
+	}
+	if p.Jitter {
+		// [50%, 100%] of the capped delay
+		delay = delay * (0.5 + 0.5*rand.Float64())
+	}
+	return time.Duration(delay)
 }
-
-// 保留 import，避免你实现前 go vet 报未使用。实现后可删。
-var _ = math.Pow
-var _ = rand.Float64
