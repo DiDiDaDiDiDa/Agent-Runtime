@@ -20,24 +20,44 @@ func NewStuckDetector() *StuckDetector {
 	return &StuckDetector{Window: 6, RepeatLimit: 3, NoProgressLimit: 4}
 }
 
-// ============================================================
-// TODO(step2) —— 你要实现的第 3 块：停滞检测
-//
-// 目标：让 detector_test.go 全绿。
-//
-// 实现要点：
-//   - 用 CallKey(tc) 生成 (工具名,参数) 指纹做计数
-//   - 只看最近 Window 条 Observation，不要全量扫描
-//   - 无进展判定：从最新往回看，遇到任何成功的 observation 就算有进展
-//
-// 边界情况（测试会覆盖）：
-//   - Observations 为空 → 不算停滞
-//   - RepeatLimit=3 意味着「窗口内已出现 2 次，即将第 3 次」时判定停滞
-// ============================================================
-
 // IsStuck 报告即将执行 next 是否构成停滞。
 //
-// TODO(step2): 实现。
+// RepeatLimit=3 意味着「窗口内已出现 2 次，即将第 3 次」时判定停滞。
 func (d *StuckDetector) IsStuck(st *AgentState, next *ToolCall) bool {
-	panic("TODO(step2): 实现 IsStuck —— 见 detector_test.go")
+	if st == nil || len(st.Observations) == 0 {
+		return false
+	}
+	obs := st.Observations
+	if d.Window > 0 && len(obs) > d.Window {
+		obs = obs[len(obs)-d.Window:]
+	}
+
+	if next != nil && d.RepeatLimit > 0 {
+		key := CallKey(next)
+		n := 0
+		for _, o := range obs {
+			if o.CallKey == key {
+				n++
+			}
+		}
+		// 已出现 RepeatLimit-1 次，即将第 RepeatLimit 次
+		if n+1 >= d.RepeatLimit {
+			return true
+		}
+	}
+
+	if d.NoProgressLimit > 0 {
+		failStreak := 0
+		for i := len(obs) - 1; i >= 0; i-- {
+			if obs[i].Error != "" {
+				failStreak++
+				if failStreak >= d.NoProgressLimit {
+					return true
+				}
+				continue
+			}
+			break
+		}
+	}
+	return false
 }
