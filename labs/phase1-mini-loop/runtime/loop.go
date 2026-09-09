@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 )
 
@@ -51,40 +53,106 @@ func New(p Planner, r Registry, s Store, cfg LoopConfig) *Runtime {
 	}
 }
 
-// ============================================================
-// TODO(step2) —— 你要实现的第 5 块（核心）：Agent Loop
-//
-// 目标：让 loop_test.go 五个场景全绿：
-//   1. TestLoop_HappyPath          正常完成
-//   2. TestLoop_StepLimit          步数超限 → Failed
-//   3. TestLoop_ToolFailureFedBack 工具失败 → 错误写回 observation，循环继续
-//   4. TestLoop_PoisonLoop         停滞 → Failed(PoisonLoop)
-//   5. TestLoop_ContextCancelled   ctx 取消 → Cancelled
-//
-// 骨架顺序（见 01-agent-loop.md §6，八个步骤）：
-//   ① 检查 ctx.Err()                 → Cancelled
-//   ② 资源守卫：Step / Tokens 超限    → Failed
-//   ③ 组装 Context（st.Snapshot）
-//   ④ 调 planner.Next（单步超时独立于全局）
-//   ⑤ 累加 usage
-//   ⑥ decision.IsFinal() → Complete 并落盘后返回
-//   ⑦ 停滞检测 → Failed(PoisonLoop)
-//   ⑧ 执行工具 → 写回 observation → Step++ → checkpoint
-//
-// 易错点：
-//   - Complete 必须「落盘后」才返回，否则客户端看到成功但状态没存
-//   - 工具失败也要 AppendObservation，不能 return error
-//   - 每步都要 checkpoint，否则崩溃后只能从头重跑
-// ============================================================
-
-// Run 执行循环直到终态。
-//
-// TODO(step2): 实现。
-func (r *Runtime) Run(ctx context.Context, st *AgentState) error {
-	panic("TODO(step2): 实现 Run —— 见 loop_test.go")
+// goTo 迁到 next；已在目标态则是 no-op。
+func (s *ExecState) goTo(next RunStatus) error {
+	if s.Status == next {
+		return nil
+	}
+	return s.TransitionTo(next)
 }
 
-// Complete 把状态标为完成并记录最终答案。（已提供）
+// ensurePlanning 把任意非终态拉到 planning，供 planner 决策。
+func (s *ExecState) ensurePlanning() error {
+	switch s.Status {
+	case StatusPlanning:
+		return nil
+	case StatusCreated, StatusExecuting, StatusPaused:
+		return s.TransitionTo(StatusPlanning)
+	case StatusWaitingTool:
+		if err := s.TransitionTo(StatusExecuting); err != nil {
+			return err
+		}
+		return s.TransitionTo(StatusPlanning)
+	default:
+		return fmt.Errorf("cannot plan from status %s", s.Status)
+	}
+}
+
+// Run 执行循环直到终态。
+func (r *Runtime) Run(ctx context.Context, st *AgentState) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return r.terminate(ctx, st, StatusCancelled, AsRuntimeError(err))
+		}
+		if r.cfg.MaxSteps > 0 && st.Exec.Step >= r.cfg.MaxSteps {
+			return r.terminate(ctx, st, StatusFailed, ErrStepLimit)
+		}
+		if r.cfg.MaxTokens > 0 && st.TotalTokens() >= r.cfg.MaxTokens {
+			return r.terminate(ctx, st, StatusFailed, ErrTokenLimit)
+		}
+		if r.Hooks.OnStep != nil {
+			r.Hooks.OnStep(st)
+		}
+
+		if err := st.Exec.ensurePlanning(); err != nil {
+			return err
+		}
+
+		snap := st.Snapshot(r.registry.Specs())
+		planCtx := ctx
+		cancel := func() {}
+		if r.cfg.StepTimeout > 0 {
+			planCtx, cancel = context.WithTimeout(ctx, r.cfg.StepTimeout)
+		}
+		decision, usage, err := r.planner.Next(planCtx, snap)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return r.terminate(ctx, st, StatusCancelled, AsRuntimeError(err))
+			}
+			return r.terminate(ctx, st, StatusFailed, AsRuntimeError(err))
+		}
+		st.AddUsage(usage)
+
+		if decision.IsFinal() {
+			// 只有 executing 能进入 completed。
+			if err := st.Exec.goTo(StatusExecuting); err != nil {
+				return err
+			}
+			return r.complete(ctx, st, decision.Answer)
+		}
+
+		if r.detector.IsStuck(st, decision.ToolCall) {
+			return r.terminate(ctx, st, StatusFailed, ErrPoisonLoop)
+		}
+
+		if err := st.Exec.goTo(StatusExecuting); err != nil {
+			return err
+		}
+		if err := st.Exec.goTo(StatusWaitingTool); err != nil {
+			return err
+		}
+
+		obs := r.executor.Execute(ctx, st.Meta.RunID, decision.ToolCall)
+		st.AppendObservation(obs)
+		st.Exec.Step++
+
+		if r.Hooks.AfterToolBeforeCheckpoint != nil {
+			if hookErr := r.Hooks.AfterToolBeforeCheckpoint(st); hookErr != nil {
+				return hookErr
+			}
+		}
+
+		if err := st.Exec.goTo(StatusExecuting); err != nil {
+			return err
+		}
+		if err := r.store.Save(ctx, st); err != nil {
+			return err
+		}
+	}
+}
+
+// complete 把状态标为完成并记录最终答案。
 func (r *Runtime) complete(ctx context.Context, st *AgentState, answer string) error {
 	if err := st.Exec.Terminate(StatusCompleted, nil); err != nil {
 		return err
@@ -96,7 +164,7 @@ func (r *Runtime) complete(ctx context.Context, st *AgentState, answer string) e
 	return r.store.Save(ctx, st)
 }
 
-// terminate 把状态标为失败/取消并落盘。（已提供）
+// terminate 把状态标为失败/取消并落盘。
 func (r *Runtime) terminate(ctx context.Context, st *AgentState, status RunStatus, cause error) error {
 	if err := st.Exec.Terminate(status, cause); err != nil {
 		return err
@@ -107,22 +175,91 @@ func (r *Runtime) terminate(ctx context.Context, st *AgentState, status RunStatu
 	return cause
 }
 
-// ============================================================
-// TODO(step4) —— 崩溃恢复
-//
-// 目标：让 recovery_test.go 全绿，核心是
-//       TestResume_NoDoubleExecution（恢复后工具总执行次数仍为 1）。
-//
-// 步骤：
-//   ① Load 状态；已是终态 → 返回 ErrNotResumable
-//   ② 若停在 waiting_tool，先 reconcile 最后一个工具调用：
-//        查 ToolExecLog → pending 时按 ToolSpec 的 RecoveryMode 决策
-//   ③ 继续 Run
-// ============================================================
-
 // Resume 从持久化状态恢复执行。
-//
-// TODO(step4): 实现。
 func (r *Runtime) Resume(ctx context.Context, runID string) error {
-	panic("TODO(step4): 实现 Resume —— 见 recovery_test.go")
+	st, err := r.store.Load(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if st.Exec.Status.IsTerminal() {
+		return ErrNotResumable
+	}
+	if st.Exec.Status == StatusWaitingTool {
+		if err := r.reconcilePendingTool(ctx, st); err != nil {
+			return err
+		}
+	}
+	return r.Run(ctx, st)
+}
+
+func (r *Runtime) reconcilePendingTool(ctx context.Context, st *AgentState) error {
+	tc := lastToolCall(st)
+	if tc == nil {
+		return nil
+	}
+	log, err := r.store.GetToolLog(ctx, st.Meta.RunID, tc.ID)
+	if err != nil {
+		if errors.Is(err, ErrRunNotFound) {
+			return nil
+		}
+		return err
+	}
+	switch log.Status {
+	case ToolSucceeded, ToolFailed:
+		if !hasObservation(st, tc.ID) {
+			st.AppendObservation(Observation{
+				ToolCallID: tc.ID,
+				CallKey:    CallKey(tc),
+				Output:     log.Output,
+				Error:      log.Error,
+			})
+			st.Exec.Step++
+		}
+		if err := st.Exec.goTo(StatusExecuting); err != nil {
+			return err
+		}
+		return r.store.Save(ctx, st)
+	case ToolPending:
+		tool, ok := r.registry.Get(tc.Name)
+		if !ok {
+			return fmt.Errorf("pending tool %q not registered", tc.Name)
+		}
+		switch r.executor.recoveryDecision(tool.Spec()) {
+		case RecoveryRetry:
+			obs := r.executor.Execute(ctx, st.Meta.RunID, tc)
+			if !hasObservation(st, tc.ID) {
+				st.AppendObservation(obs)
+				st.Exec.Step++
+			}
+			if err := st.Exec.goTo(StatusExecuting); err != nil {
+				return err
+			}
+			return r.store.Save(ctx, st)
+		case RecoveryRequireHuman:
+			return fmt.Errorf("tool %q pending with side effect: human confirmation required", tc.Name)
+		default:
+			return fmt.Errorf("tool %q pending with side effect: refuse to auto-retry", tc.Name)
+		}
+	}
+	return nil
+}
+
+func lastToolCall(st *AgentState) *ToolCall {
+	for i := len(st.Messages) - 1; i >= 0; i-- {
+		m := st.Messages[i]
+		if len(m.ToolCalls) > 0 {
+			tc := m.ToolCalls[len(m.ToolCalls)-1]
+			return &tc
+		}
+	}
+	return nil
+}
+
+func hasObservation(st *AgentState, callID string) bool {
+	for _, o := range st.Observations {
+		if o.ToolCallID == callID {
+			return true
+		}
+	}
+	return false
 }
