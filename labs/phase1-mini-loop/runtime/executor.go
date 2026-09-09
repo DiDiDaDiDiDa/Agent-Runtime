@@ -24,36 +24,81 @@ func NewExecutor(r Registry, s Store) *Executor {
 	return &Executor{registry: r, store: s, Timeout: 30 * time.Second}
 }
 
-// ============================================================
-// TODO(step2) —— 你要实现的第 2 块：幂等工具执行
-//
-// 目标：让 executor_test.go 全绿，尤其是
-//       TestExecute_IdempotentOnReplay（同一 ToolCallID 只真实执行一次）。
-//
-// 必须遵守的顺序（write-ahead log，见 04-error-and-recovery.md §4）：
-//   ① 查 ToolExecLog：已 succeeded → 直接返回旧结果，不再执行
-//   ② 写 pending 日志
-//   ③ 真正调用工具
-//   ④ 写最终结果（succeeded / failed）
-//
-// 顺序反了（先执行后记录）的后果：崩溃后无法判断工具是否已执行。
-// ============================================================
-
 // Execute 执行一次工具调用，返回 Observation。
 //
-// 注意：本函数**不返回 error**。工具失败要作为 Observation.Error 写回状态，
-// 让模型看到失败原因并自纠 —— 这是 Agent Runtime 的核心设计哲学。
+// 本函数不返回 error。工具失败作为 Observation.Error 写回状态，
+// 让模型看到失败原因并自纠。
 //
-// TODO(step2): 实现。
+// write-ahead 顺序：
+//  1. 查 ToolExecLog：已 succeeded → 直接返回旧结果
+//  2. 写 pending 日志
+//  3. 真正调用工具
+//  4. 写最终结果（succeeded / failed）
 func (e *Executor) Execute(ctx context.Context, runID string, tc *ToolCall) Observation {
-	panic("TODO(step2): 实现 Execute —— 见 executor_test.go")
+	obs := Observation{
+		ToolCallID: tc.ID,
+		CallKey:    CallKey(tc),
+	}
+
+	if existing, err := e.store.GetToolLog(ctx, runID, tc.ID); err == nil && existing != nil {
+		if existing.Status == ToolSucceeded || existing.Status == ToolFailed {
+			obs.Output = existing.Output
+			obs.Error = existing.Error
+			if existing.FinishedAt != nil {
+				obs.Duration = existing.FinishedAt.Sub(existing.StartedAt)
+			}
+			return obs
+		}
+	}
+
+	now := time.Now().UTC()
+	log := &ToolExecLog{
+		RunID:      runID,
+		ToolCallID: tc.ID,
+		ToolName:   tc.Name,
+		Status:     ToolPending,
+		StartedAt:  now,
+	}
+	_ = e.store.PutToolLog(ctx, log)
+
+	tool, ok := e.registry.Get(tc.Name)
+	if !ok {
+		obs = e.unknownToolObservation(tc)
+		e.finishLog(ctx, log, ToolFailed, "", obs.Error)
+		return obs
+	}
+
+	callCtx := ctx
+	cancel := func() {}
+	if e.Timeout > 0 {
+		callCtx, cancel = context.WithTimeout(ctx, e.Timeout)
+	}
+	start := time.Now()
+	out, err := tool.Invoke(callCtx, tc.Arguments)
+	cancel()
+	obs.Duration = time.Since(start)
+
+	if err != nil {
+		obs.Error = err.Error()
+		e.finishLog(ctx, log, ToolFailed, "", obs.Error)
+		return obs
+	}
+
+	obs.Output, obs.Truncated = truncate(out)
+	e.finishLog(ctx, log, ToolSucceeded, obs.Output, "")
+	return obs
 }
 
-// ---------- 以下是已提供的辅助函数 ----------
+func (e *Executor) finishLog(ctx context.Context, log *ToolExecLog, status ToolExecStatus, output, errMsg string) {
+	now := time.Now().UTC()
+	log.Status = status
+	log.Output = output
+	log.Error = errMsg
+	log.FinishedAt = &now
+	_ = e.store.PutToolLog(ctx, log)
+}
 
 // unknownToolObservation 构造「工具不存在」的观察结果。
-//
-// 关键：要把可用工具列表一起给模型，它下一轮通常能自纠。
 func (e *Executor) unknownToolObservation(tc *ToolCall) Observation {
 	var avail string
 	if mr, ok := e.registry.(*MapRegistry); ok {
@@ -77,10 +122,12 @@ func truncate(s string) (string, bool) {
 
 // recoveryDecision 决定 pending 态的工具在恢复时怎么处理。
 //
-// TODO(step4): step2 可先忽略本函数；step4 做崩溃恢复时再实现。
-// 决策依据是 ToolSpec 的声明（见 04-error-and-recovery.md §4）：
+// 决策依据是 ToolSpec 的声明：
 //   - Idempotent            → 直接重试
 //   - 有副作用但不幂等       → 按 RecoveryMode 决定 Fail / RequireHuman
 func (e *Executor) recoveryDecision(spec ToolSpec) RecoveryMode {
-	panic("TODO(step4): 实现 recoveryDecision —— 见 recovery_test.go")
+	if spec.Idempotent {
+		return RecoveryRetry
+	}
+	return spec.RecoveryMode
 }
