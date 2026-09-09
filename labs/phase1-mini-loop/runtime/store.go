@@ -70,7 +70,9 @@ func (m *MemStore) Save(ctx context.Context, st *AgentState) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if cur, ok := m.vers[st.Meta.RunID]; ok && cur != st.Exec.Version {
+	// TransitionTo 会递增 Version，Save 也会递增。CAS 只拒绝落后写入：
+	// 内存版本 < 已落盘版本 才是冲突，等于或超前都允许（本 actor 的合法推进）。
+	if cur, ok := m.vers[st.Meta.RunID]; ok && st.Exec.Version < cur {
 		return ErrVersionConflict
 	}
 	st.Exec.Version++
